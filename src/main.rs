@@ -256,6 +256,10 @@ struct App {
     import_mm: f32,
     printers: Arc<Mutex<(Vec<String>, String)>>,
     printer: String,
+    /// Windows : réglages du pilote gardés d'une impression à l'autre (imprimante → DEVMODE).
+    driver_settings: Arc<Mutex<std::collections::BTreeMap<String, String>>>,
+    /// Fenêtre de l'appli (Windows), parente de la fenêtre de réglages du pilote.
+    hwnd: Option<isize>,
     status: (String, bool),
     tx: Sender<(String, bool)>,
     rx: Receiver<(String, bool)>,
@@ -353,6 +357,8 @@ impl App {
             import_mm: p.import_mm,
             printers,
             printer: p.printer.clone(),
+            driver_settings: Arc::new(Mutex::new(p.driver_settings.clone())),
+            hwnd: None,
             status: (
                 if has_restore {
                     "Dernière planche rouverte. Réglages restaurés.".into()
@@ -578,6 +584,7 @@ impl App {
             import_mm: self.import_mm,
             zoom: self.zoom,
             printer: self.printer.clone(),
+            driver_settings: self.driver_settings.lock().unwrap().clone(),
             src_icc: self.color.src.as_ref().map(|p| p.path.clone()),
             out_icc: self.color.out.as_ref().map(|p| p.path.clone()),
             intent: self.color.intent,
@@ -625,8 +632,9 @@ impl App {
         };
         let multi = pages.len() > 1 || page != u32::MAX && pdf::page_count(path).is_ok_and(|n| n > 1);
         let mut added = 0;
-        for p in pages {
-            match pdf::render(path, p) {
+        let rendered = pdf::render_pages(path, &pages);
+        for (p, r) in pages.into_iter().zip(rendered) {
+            match r {
                 Ok(img) => {
                     let name = if multi { format!("{stem} · p.{}", p + 1) } else { stem.clone() };
                     self.push_design(ctx, name, path, p, img);
@@ -757,34 +765,38 @@ impl App {
         let tx = self.tx.clone();
         let rctx = ctx.clone();
         let icc = self.color.out.as_ref().map(|p| p.bytes.clone());
+        let driver_settings = self.driver_settings.clone();
+        let hwnd = self.hwnd;
         if print::SEND_PDF {
             self.say(format!("Préparation de l'impression… envoi à « {printer} »."), false);
         } else {
-            self.say("Préparation de l'impression… la fenêtre d'impression Windows va s'ouvrir.", false);
+            self.say("Préparation de l'impression… les réglages de l'imprimante vont s'ouvrir.", false);
         }
         std::thread::spawn(move || {
-            let dir: PathBuf = std::env::temp_dir().join("planche-contact");
-            let _ = std::fs::create_dir_all(&dir);
-            let mut files = Vec::new();
-            if print::SEND_PDF {
+            #[cfg(not(windows))]
+            let sent = {
+                let _ = (&driver_settings, hwnd);
                 // Mac et Linux : la planche en PDF A4, comme l'export.
+                let dir: PathBuf = std::env::temp_dir().join("planche-contact");
+                let _ = std::fs::create_dir_all(&dir);
                 let f = dir.join("planche.pdf");
                 if let Err(e) = render::export_pdf(&imgs, &layout, &settings, settings.pages, &f, icc.as_ref().map(|b| b.as_slice())) {
                     let _ = tx.send((format!("Échec du rendu : {e}"), true));
                     return;
                 }
-                files.push(f);
-            }
-            for pg in (0..settings.pages).filter(|_| !print::SEND_PDF) {
-                let img = render::render_page(&imgs, &layout, &settings, pg, 300.0);
-                let f = dir.join(format!("page{}.png", pg + 1));
-                if let Err(e) = img.save(&f) {
-                    let _ = tx.send((format!("Échec du rendu : {e}"), true));
-                    return;
-                }
-                files.push(f);
-            }
-            let msg = match print::print_files(&printer, &files, &dir) {
+                let bytes = std::fs::read(&f).map_err(|e| e.to_string());
+                let _ = std::fs::remove_file(&f);
+                bytes.and_then(|b| print::print_pdf(&printer, &b))
+            };
+            #[cfg(windows)]
+            let sent = {
+                let pages: Vec<_> = (0..settings.pages).map(|pg| render::render_page(&imgs, &layout, &settings, pg, 300.0)).collect();
+                let saved = driver_settings.lock().unwrap().get(&printer).cloned();
+                print::print_pages(&printer, &pages, saved.as_deref(), hwnd, icc.is_some()).map(|dm| {
+                    driver_settings.lock().unwrap().insert(printer.clone(), dm);
+                })
+            };
+            let msg = match sent {
                 Ok(()) => ("Impression envoyée.".to_string(), false),
                 Err(e) if e == "annulée" => ("Impression annulée.".to_string(), false),
                 Err(e) => (format!("Échec de l'impression : {e}"), true),
@@ -914,8 +926,19 @@ fn open_file(path: &Path) -> std::io::Result<()> {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
+        #[cfg(windows)]
+        if self.hwnd.is_none() {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(h) = frame.window_handle()
+                && let RawWindowHandle::Win32(w) = h.as_raw()
+            {
+                self.hwnd = Some(w.hwnd.get());
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = frame;
 
         // Ouverture d'une planche enregistrée : remplace la planche actuelle.
         if let Some(pl) = self.pending_open.take() {

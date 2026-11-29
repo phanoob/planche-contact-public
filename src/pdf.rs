@@ -1,7 +1,7 @@
 //! Lecture des PDF : chaque page devient une image.
-//! - Windows : moteur PDF intégré (Windows.Data.Pdf, aucune DLL à installer).
-//! - Mac et Linux : outils de Poppler (`pdfinfo`, `pdftoppm`), à installer à part
-//!   (Linux : paquet poppler-utils ; Mac : `brew install poppler`).
+//! - Partout : craft-pdf (lecteur Hayro en Rust, rien à installer).
+//! - Windows : si craft-pdf échoue ou signale un manque (image illisible, contenu tronqué),
+//!   le moteur PDF intégré à Windows (Windows.Data.Pdf) prend le relais.
 
 use image::RgbaImage;
 use std::path::Path;
@@ -14,7 +14,7 @@ pub fn is_pdf(path: &Path) -> bool {
 }
 
 #[cfg(windows)]
-mod imp {
+mod win {
     use super::*;
     use windows::core::HSTRING;
     use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
@@ -66,86 +66,93 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
-mod imp {
+/// Lecteur craft-pdf.
+mod craft {
     use super::*;
-    use std::process::Command;
+    use craft_pdf::raster::{self, Options, RenderCache};
+    use std::sync::Arc;
 
-    const MISSING: &str = "pour lire les PDF, installez Poppler (Linux : paquet poppler-utils ; Mac : brew install poppler)";
-
-    /// Outil de Poppler : dans le PATH, ou dans les dossiers de Homebrew (une appli lancée
-    /// depuis le Finder ne voit pas le PATH du terminal).
-    fn tool(name: &str) -> Command {
-        for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"] {
-            let p = Path::new(dir).join(name);
-            if p.is_file() {
-                return Command::new(p);
+    fn open(path: &Path) -> Result<craft_pdf::syntax::Pdf, String> {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        craft_pdf::open(Arc::new(bytes), None).map_err(|e| {
+            let msg = format!("{e:?}");
+            if msg.contains("Decrypt") || msg.contains("Password") || msg.contains("Encrypt") {
+                "PDF protégé par un mot de passe".to_string()
+            } else {
+                format!("PDF illisible ({e})")
             }
-        }
-        Command::new(name)
-    }
-
-    fn run(mut cmd: Command) -> Result<Vec<u8>, String> {
-        let out = cmd.env("LC_ALL", "C").env("LANG", "C").output().map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound { MISSING.to_string() } else { e.to_string() }
-        })?;
-        if out.status.success() {
-            return Ok(out.stdout);
-        }
-        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        if msg.to_lowercase().contains("password") {
-            Err("PDF protégé par un mot de passe".into())
-        } else if msg.is_empty() {
-            Err("PDF illisible".into())
-        } else {
-            Err(msg)
-        }
+        })
     }
 
     pub fn page_count(path: &Path) -> Result<u32, String> {
-        let mut cmd = tool("pdfinfo");
-        cmd.arg(path);
-        let out = run(cmd)?;
-        String::from_utf8_lossy(&out)
-            .lines()
-            .find_map(|l| l.strip_prefix("Pages:").and_then(|n| n.trim().parse().ok()))
-            .ok_or_else(|| "nombre de pages introuvable".to_string())
+        let n = open(path)?.pages().len();
+        if n == 0 { Err("PDF sans page".into()) } else { Ok(n as u32) }
     }
 
-    pub fn render(path: &Path, index: u32) -> Result<RgbaImage, String> {
-        // Fichier de sortie unique : plusieurs pages peuvent être rendues en même temps.
-        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join("planche-contact");
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let base = dir.join(format!("pdf-{}-{n}", std::process::id()));
-        let page = (index + 1).to_string();
-        let mut cmd = tool("pdftoppm");
-        // -scale-to : le côté le plus long de la page fait LONG_SIDE_PX pixels.
-        cmd.args(["-png", "-singlefile", "-f", &page, "-l", &page, "-scale-to"])
-            .arg((LONG_SIDE_PX as u32).to_string())
-            .arg(path)
-            .arg(&base);
-        run(cmd)?;
-        let png = base.with_extension("png");
-        let img = image::open(&png).map(|i| i.to_rgba8()).map_err(|e| e.to_string());
-        let _ = std::fs::remove_file(&png);
-        img
+    /// La page, et `true` si le lecteur a signalé un manque (image illisible, contenu tronqué).
+    pub fn render(path: &Path, index: u32) -> Result<(RgbaImage, bool), String> {
+        let pdf = open(path)?;
+        let pages = pdf.pages();
+        let page = pages.get(index as usize).ok_or("page introuvable")?;
+        let (w, h) = page.render_dimensions();
+        let k = (LONG_SIDE_PX / f64::from(w.max(h)).max(1.0)) as f32;
+        // Fond blanc, comme le moteur de Windows : la transparence devient blanche.
+        let opts = Options { scale: [k, k], background: [255; 4], ..Options::default() };
+        let r = raster::render(page, &RenderCache::new(), &Default::default(), &opts).map_err(|e| format!("rendu impossible ({e:?})"))?;
+        let flawed = !r.diagnostics.is_empty();
+        let (rw, rh) = (r.width, r.height);
+        // Fond opaque : les pixels prémultipliés valent les pixels ordinaires.
+        let img = RgbaImage::from_raw(rw, rh, r.bytes().to_vec()).ok_or("rendu incomplet")?;
+        Ok((img, flawed))
     }
 }
 
 /// Nombre de pages du PDF.
 pub fn page_count(path: &Path) -> Result<u32, String> {
-    run(path, |p| imp::page_count(p))
+    run(path, |p| {
+        let r = craft::page_count(p);
+        #[cfg(windows)]
+        if r.is_err() {
+            if let Ok(n) = win::page_count(p) {
+                return Ok(n);
+            }
+        }
+        r
+    })
 }
 
 /// Page `index` (à partir de 0) rendue en image.
 pub fn render(path: &Path, index: u32) -> Result<RgbaImage, String> {
-    run(path, move |p| imp::render(p, index))
+    run(path, move |p| {
+        let r = craft::render(p, index);
+        #[cfg(windows)]
+        if !matches!(r, Ok((_, false))) {
+            if let Ok(img) = win::render(p, index) {
+                return Ok(img);
+            }
+        }
+        r.map(|(img, _)| img)
+    })
 }
 
-/// Exécute dans un fil à part : les appels Windows attendent des opérations asynchrones,
-/// et les outils de Poppler sont des programmes externes ; on évite de bloquer la fenêtre.
+/// Plusieurs pages, rendues en parallèle (un PDF lourd, avec dégradés et transparences, peut
+/// demander plusieurs secondes par page).
+pub fn render_pages(path: &Path, pages: &[u32]) -> Vec<Result<RgbaImage, String>> {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
+    let mut out: Vec<Option<Result<RgbaImage, String>>> = (0..pages.len()).map(|_| None).collect();
+    for (chunk_pages, chunk_out) in pages.chunks(threads).zip(out.chunks_mut(threads)) {
+        std::thread::scope(|s| {
+            let handles: Vec<_> = chunk_pages.iter().map(|&p| s.spawn(move || render(path, p))).collect();
+            for (h, slot) in handles.into_iter().zip(chunk_out.iter_mut()) {
+                *slot = Some(h.join().unwrap_or_else(|_| Err("erreur interne du lecteur PDF".into())));
+            }
+        });
+    }
+    out.into_iter().map(|r| r.unwrap_or_else(|| Err("page non rendue".into()))).collect()
+}
+
+/// Exécute dans un fil à part : les appels Windows attendent des opérations asynchrones ;
+/// on évite de bloquer la fenêtre.
 fn run<T: Send>(path: &Path, f: impl FnOnce(&Path) -> Result<T, String> + Send) -> Result<T, String> {
     std::thread::scope(|s| s.spawn(|| f(path)).join().unwrap_or_else(|_| Err("erreur interne du lecteur PDF".into())))
 }
@@ -160,5 +167,52 @@ mod tests {
         let img = super::render(p, 0).unwrap();
         println!("{n} page(s), page 1 = {} x {}", img.width(), img.height());
         img.save(std::env::temp_dir().join("pdf-page1.png")).unwrap();
+    }
+
+    /// Compare craft-pdf et le moteur de Windows : `PDF_COMPARE` = chemins séparés par « | ».
+    #[cfg(windows)]
+    #[test]
+    fn compare_engines() {
+        let Ok(list) = std::env::var("PDF_COMPARE") else { return };
+        let out = std::env::temp_dir().join("pdf-compare");
+        std::fs::create_dir_all(&out).unwrap();
+        for (i, p) in list.split('|').enumerate() {
+            let p = std::path::Path::new(p);
+            let t = std::time::Instant::now();
+            let c = super::craft::render(p, 0);
+            let tc = t.elapsed();
+            let t = std::time::Instant::now();
+            let w = super::win::render(p, 0);
+            let tw = t.elapsed();
+            let nc = super::craft::page_count(p);
+            let nw = super::win::page_count(p);
+            let name = p.file_name().unwrap().to_string_lossy();
+            match (c, w) {
+                (Ok((c, flawed)), Ok(w)) => {
+                    let w2 = if (w.width(), w.height()) != (c.width(), c.height()) {
+                        image::imageops::resize(&w, c.width(), c.height(), image::imageops::FilterType::Triangle)
+                    } else {
+                        w.clone()
+                    };
+                    let (mut sum, mut big) = (0u64, 0u64);
+                    for (a, b) in c.pixels().zip(w2.pixels()) {
+                        let d: u32 = (0..3).map(|k| (a[k] as i32 - b[k] as i32).unsigned_abs()).sum();
+                        sum += d as u64;
+                        if d > 96 {
+                            big += 1;
+                        }
+                    }
+                    let n = (c.width() * c.height()) as f64;
+                    println!(
+                        "{i} {name}: pages {nc:?}/{nw:?}  craft {}x{} {:?}{}  win {}x{} {:?}  écart moyen {:.2}/255  pixels très différents {:.3} %",
+                        c.width(), c.height(), tc, if flawed { " MANQUE" } else { "" }, w.width(), w.height(), tw,
+                        sum as f64 / n / 3.0, big as f64 / n * 100.0
+                    );
+                    c.save(out.join(format!("{i}-craft.png"))).unwrap();
+                    w2.save(out.join(format!("{i}-win.png"))).unwrap();
+                }
+                (c, w) => println!("{i} {name}: craft {:?} / win {:?}", c.map(|_| ()), w.map(|_| ())),
+            }
+        }
     }
 }

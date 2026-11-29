@@ -87,6 +87,9 @@ pub struct Prefs {
     pub formats: Vec<Format>,
     /// Format appliqué aux nouvelles images (nom), ou aucun.
     pub import_format: Option<String>,
+    /// Windows : réglages du pilote choisis à la dernière impression (imprimante → DEVMODE en
+    /// hexadécimal).
+    pub driver_settings: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for Prefs {
@@ -116,6 +119,7 @@ impl Default for Prefs {
             designs: Vec::new(),
             formats: Format::defaults(),
             import_format: None,
+            driver_settings: Default::default(),
         }
     }
 }

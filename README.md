@@ -8,7 +8,7 @@ Faite pour Windows ; prévue aussi pour Mac et Linux (voir plus bas, non testé)
 ## Fonctions
 
 - Glisser-déposer ou bouton « Ajouter des images » (PNG, JPEG, WebP, BMP, GIF, TIFF, PDF).
-  Un PDF donne un design par page, rendu par le moteur PDF de Windows.
+  Un PDF donne un design par page, rendu par craft-pdf (le moteur PDF de Windows en secours).
 - Clic droit sur une image : nombre d'exemplaires, largeur, format, portrait / paysage, retirer.
 - Touche Suppr sur l'image sélectionnée : un exemplaire de moins (retirée au dernier).
 - Annuler / Rétablir (Ctrl+Z, Ctrl+Y ou Ctrl+Maj+Z).
@@ -31,8 +31,9 @@ Faite pour Windows ; prévue aussi pour Mac et Linux (voir plus bas, non testé)
 - Mire de test couleur (gris, couleurs pures, teintes chair, dégradés) à ajouter en un clic.
 - Couleurs : profil ICC des images et de sortie (LittleCMS), intention de rendu,
   compensation du point noir, aperçu fidèle à l'écran, teinte R/V/B, luminosité, contraste.
-- Export PDF (profil ICC embarqué) ou impression via la boîte d'impression Windows
-  (papier, qualité, miroir du pilote…).
+- Export PDF (profil ICC embarqué) ou impression directe par craft-print : sous Windows, la
+  fenêtre de réglages du pilote s'ouvre (papier, qualité, miroir…), puis les pages partent en
+  A4 à 300 dpi ; les réglages choisis sont gardés pour la fois suivante, par imprimante.
 - Réglages et dernière planche enregistrés automatiquement dans `PlancheContact/reglages.json`,
   sous `%APPDATA%` (Windows), `~/Library/Application Support` (Mac) ou `~/.config` (Linux).
 
@@ -61,17 +62,23 @@ $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE\.cargo\registry\src=deps 
 On peut aussi passer des images au lancement : `planche-contact.exe "image.png*4" "autre.png*2"`
 (le nombre après `*` est le nombre d'exemplaires).
 
+## Bibliothèques craft-libs
+
+craft-pdf et craft-print viennent de [craft-libs](https://github.com/storytold/craft-libs)
+(MIT ou Apache-2.0), fixées à un commit dans `Cargo.toml`. craft-pdf a besoin de copies
+retouchées de Hayro, vello et kurbo : la section `[patch.crates-io]` les prend au même commit.
+Pour changer de commit, changer les deux ensemble.
+
 ## Mac et Linux
 
 Non testé faute de machine, mais prévu pour compiler et fonctionner :
 
 - Compiler : `cargo build --release` (il faut un compilateur C pour LittleCMS : Xcode Command Line
   Tools sur Mac, `gcc` sous Linux).
-- Impression : par CUPS (`lpstat`, `lp`). Pas de boîte d'impression : la planche part en PDF A4,
-  à taille réelle, avec les réglages par défaut de l'imprimante (papier, qualité, couleurs du
+- Impression : par CUPS, avec craft-print. Pas de fenêtre de réglages : la planche part en PDF
+  A4, à taille réelle, avec les réglages par défaut de l'imprimante (papier, qualité, couleurs du
   pilote : préférences du système ou http://localhost:631).
-- PDF : lus avec Poppler (`pdfinfo`, `pdftoppm`) : paquet `poppler-utils` sous Linux,
-  `brew install poppler` sur Mac.
+- PDF : lus par craft-pdf, rien à installer.
 - Profils ICC proposés : ceux de ColorSync (Mac) ou de `/usr/share/color/icc` et
   `~/.local/share/icc` (Linux).
 - Sur Mac, la touche « effacer » retire un exemplaire comme Suppr ; Cmd remplace Ctrl.

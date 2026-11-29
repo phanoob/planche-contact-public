@@ -12,6 +12,11 @@ pdf-writer = "0.15.0"
 rfd = "0.18.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+# Bibliothèques des applis Craft (MIT ou Apache-2.0), toutes au même commit que les patchs plus bas.
+# Lecture des PDF sur tous les systèmes, sans Poppler ni moteur Windows.
+craft-pdf = { git = "https://github.com/storytold/craft-libs", rev = "186a229c8da8db5916f8a863dfd894f1879af735", features = ["raster"] }
+# Impression : Windows (pixels par GDI, réglages du pilote) et CUPS (Mac, Linux).
+craft-print = { git = "https://github.com/storytold/craft-libs", rev = "186a229c8da8db5916f8a863dfd894f1879af735" }
 
 [features]
 default = []
@@ -22,4 +27,16 @@ portable = []
 winresource = "0.1"
 
 [target.'cfg(windows)'.dependencies]
+# Fenêtre de l'appli, parente de la fenêtre de réglages du pilote.
+raw-window-handle = "0.6"
 windows = { version = "0.62.2", features = ["Data_Pdf", "Storage", "Storage_Streams", "Foundation"] }
+
+# craft-pdf lit avec des copies retouchées de Hayro, vello et kurbo : celles de craft-libs, au même commit.
+[patch.crates-io]
+hayro = { git = "https://github.com/storytold/craft-libs", rev = "186a229c8da8db5916f8a863dfd894f1879af735" }
+hayro-syntax = { git = "https://github.com/storytold/craft-libs", rev = "186a229c8da8db5916f8a863dfd894f1879af735" }
+hayro-interpret = { git = "https://github.com/storytold/craft-libs", rev = "186a229c8da8db5916f8a863dfd894f1879af735" }
+hayro-jbig2 = { git = "https://github.com/storytold/craft-libs", rev = "186a229c8da8db5916f8a863dfd894f1879af735" }
+vello_common = { git = "https://github.com/storytold/craft-libs", rev = "186a229c8da8db5916f8a863dfd894f1879af735" }
+vello_cpu = { git = "https://github.com/storytold/craft-libs", rev = "186a229c8da8db5916f8a863dfd894f1879af735" }
+kurbo = { git = "https://github.com/storytold/craft-libs", rev = "186a229c8da8db5916f8a863dfd894f1879af735" }
