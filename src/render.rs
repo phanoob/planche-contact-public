@@ -143,7 +143,7 @@ pub fn export_pdf(
                     c.stroke();
                     continue;
                 }
-                match s.shape {
+                match p.shape {
                     Shape::Rect => {
                         c.rect(x, y, w, h);
                     }
@@ -191,9 +191,8 @@ fn contour(img: &mut RgbImage, p: &Placed, s: &Settings, pxmm: f32) {
         }
         return;
     }
-    let shape = s.shape;
     let (x, y, w, h) = (p.x * pxmm, p.y * pxmm, p.w * pxmm, p.h * pxmm);
-    match shape {
+    match p.shape {
         Shape::Rect => {
             let (x1, y1) = ((x + w) as i32, (y + h) as i32);
             for i in 0..=(w as i32) {
@@ -269,12 +268,14 @@ mod tests {
         let mk = |c: [u8; 4], w, h| Arc::new(RgbaImage::from_pixel(w, h, image::Rgba(c)));
         let imgs = vec![mk([230, 80, 40, 255], 900, 600), mk([30, 140, 60, 255], 600, 800)];
         let items = vec![
-            Placed { design: 0, page: 0, x: 8.0, y: 8.0, w: 53.0, h: 36.3, iw: 54.5, ih: 36.3 },
-            Placed { design: 1, page: 0, x: 64.0, y: 8.0, w: 43.0, h: 56.3, iw: 43.0, ih: 57.3 },
+            Placed { design: 0, page: 0, x: 8.0, y: 8.0, w: 53.0, h: 36.3, iw: 54.5, ih: 36.3, shape: Shape::Rect },
+            Placed { design: 1, page: 0, x: 64.0, y: 8.0, w: 43.0, h: 56.3, iw: 43.0, ih: 57.3, shape: Shape::Rect },
         ];
-        let layout = Layout { items, pages_needed: 1, oversize: vec![] };
+        let mut layout = Layout { items, pages_needed: 1, oversize: vec![] };
         for (shape, corners, n) in [(Shape::Rect, false, "rect"), (Shape::Ellipse, false, "ell"), (Shape::Rect, true, "coins")] {
-            let s = Settings { shape, corners, ..Settings::default() };
+            let s = Settings { corners, ..Settings::default() };
+            // Le premier garde sa forme : une planche peut mélanger carrés et ronds.
+            layout.items[1].shape = shape;
             export_pdf(&imgs, &layout, &s, 1, &dir.join(format!("t-{n}.pdf")), None).unwrap();
             render_page(&imgs, &layout, &s, 0, 100.0).save(dir.join(format!("t-{n}.png"))).unwrap();
         }

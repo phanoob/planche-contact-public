@@ -17,6 +17,8 @@ serde_json = "1.0.154"
 craft-pdf = { git = "https://github.com/storytold/craft-libs", rev = "186a229c8da8db5916f8a863dfd894f1879af735", features = ["raster"] }
 # Impression : Windows (pixels par GDI, réglages du pilote) et CUPS (Mac, Linux).
 craft-print = { git = "https://github.com/storytold/craft-libs", rev = "186a229c8da8db5916f8a863dfd894f1879af735" }
+# Lecture des SVG (usvg + resvg, polices du système pour les textes).
+craft-svg = { git = "https://github.com/storytold/craft-libs", rev = "186a229c8da8db5916f8a863dfd894f1879af735", default-features = false, features = ["tree-render-system-fonts"] }
 
 [features]
 default = []

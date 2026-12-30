@@ -1,11 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod auto;
 mod icc;
 mod model;
 mod pdf;
+mod photo;
 mod prefs;
 mod print;
 mod render;
+mod svg;
 
 use eframe::egui::{
     self, epaint::EllipseShape, Align2, Color32, CornerRadius, FontFamily, FontId, Margin, Pos2, Rect,
@@ -176,6 +179,18 @@ fn stepper(ui: &mut egui::Ui, v: &mut u32, suffix: &str) {
         });
 }
 
+/// Champ d'une dimension en mm. La valeur tapée n'est appliquée qu'à la validation (Entrée, Tab
+/// ou clic ailleurs) : sinon le « 2 » de « 20 » serait déjà ramené au minimum pendant la frappe.
+/// Une valeur calculée d'après l'autre côté n'est pas bornée, pour ne pas changer celle qu'on a tapée.
+fn size_field(v: &mut f32) -> egui::DragValue<'_> {
+    egui::DragValue::new(v)
+        .range(1.0..=400.0)
+        .clamp_existing_to_range(false)
+        .update_while_editing(false)
+        .suffix(" mm")
+        .speed(0.2)
+        .fixed_decimals(1)
+}
 fn hint(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).color(MUTED).small());
 }
@@ -227,7 +242,7 @@ fn logo(ui: &mut egui::Ui) {
     }
 }
 
-fn make_tex(ctx: &egui::Context, name: &str, img: &RgbaImage, color: &icc::Color) -> egui::TextureHandle {
+fn make_tex(ctx: &egui::Context, name: &str, img: &RgbaImage, own: Option<&icc::Profile>, color: &icc::Color) -> egui::TextureHandle {
     let small;
     let src = if img.width().max(img.height()) > 1024 {
         let k = 1024.0 / img.width().max(img.height()) as f32;
@@ -241,7 +256,7 @@ fn make_tex(ctx: &egui::Context, name: &str, img: &RgbaImage, color: &icc::Color
     } else {
         img
     };
-    let shown = color.for_screen(src);
+    let shown = color.for_screen(src, own);
     let ci = egui::ColorImage::from_rgba_unmultiplied([shown.width() as usize, shown.height() as usize], shown.as_raw());
     ctx.load_texture(name, ci, egui::TextureOptions::LINEAR)
 }
@@ -254,6 +269,7 @@ struct App {
     settings: Settings,
     zoom: f32,
     import_mm: f32,
+    import_auto: bool,
     printers: Arc<Mutex<(Vec<String>, String)>>,
     printer: String,
     /// Windows : réglages du pilote gardés d'une impression à l'autre (imprimante → DEVMODE).
@@ -266,6 +282,11 @@ struct App {
     counter: u32,
     /// Images à charger à la première image (ligne de commande ou dernière planche).
     restore: Vec<prefs::SavedDesign>,
+    /// Images de la planche introuvables (clé débranchée, dossier déplacé) : gardées et
+    /// enregistrées avec la planche, pour revenir quand le fichier revient.
+    missing: Vec<prefs::SavedDesign>,
+    /// « Réessayer » vient d'être cliqué.
+    retrying: bool,
     pending_remove: Option<usize>,
     pending_clear: bool,
     color: icc::Color,
@@ -299,6 +320,7 @@ struct App {
 /// État de la planche pour annuler / rétablir.
 struct Snap {
     designs: Vec<Design>,
+    missing: Vec<prefs::SavedDesign>,
     settings: Settings,
     color_sig: String,
 }
@@ -322,7 +344,7 @@ impl App {
                     Some((x, y)) => (x.to_string(), y.parse().unwrap_or(1)),
                     None => (a, 1),
                 };
-                prefs::SavedDesign { path: path.into(), page: u32::MAX, count: n, width_mm: 0.0, rotated: false, frame: None, pan: [0.5, 0.5] }
+                prefs::SavedDesign { path: path.into(), page: u32::MAX, count: n, width_mm: 0.0, rotated: false, frame: None, pan: [0.5, 0.5], upright: true }
             })
             .collect();
 
@@ -347,6 +369,7 @@ impl App {
                 gap: p.gap,
                 pages: p.pages.max(1),
                 shape: p.shape,
+                shape_auto: p.shape_auto,
                 show_contour: p.show_contour,
                 magnet: p.magnet,
                 bleed: p.bleed,
@@ -355,6 +378,7 @@ impl App {
             },
             zoom: p.zoom.clamp(0.4, 2.5),
             import_mm: p.import_mm,
+            import_auto: p.import_auto,
             printers,
             printer: p.printer.clone(),
             driver_settings: Arc::new(Mutex::new(p.driver_settings.clone())),
@@ -371,6 +395,8 @@ impl App {
             rx,
             counter: 0,
             restore: if args.is_empty() { p.designs.clone() } else { args },
+            missing: Vec::new(),
+            retrying: false,
             pending_remove: None,
             pending_clear: false,
             color,
@@ -406,19 +432,21 @@ impl App {
                 rotated: d.rotated,
                 frame: d.frame,
                 pan: d.pan,
+                upright: d.upright,
             })
+            .chain(self.missing.iter().cloned())
             .collect()
     }
 
     // ---------------------------------------------------- Annuler / rétablir
 
     fn snap(&self) -> Snap {
-        Snap { designs: self.designs.clone(), settings: self.settings.clone(), color_sig: self.color_sig.clone() }
+        Snap { designs: self.designs.clone(), missing: self.missing.clone(), settings: self.settings.clone(), color_sig: self.color_sig.clone() }
     }
 
     /// Résumé de ce qui peut être annulé (designs et mise en page).
     fn state_sig(&self) -> String {
-        let mut s = format!("{:?}", self.settings);
+        let mut s = format!("{:?}{:?}", self.settings, self.missing);
         for d in &self.designs {
             s += &format!(
                 "|{:p} {} {:.3} {} {:?} {:.4},{:.4}",
@@ -436,11 +464,12 @@ impl App {
 
     fn apply_snap(&mut self, ctx: &egui::Context, s: Snap) {
         self.designs = s.designs;
+        self.missing = s.missing;
         self.settings = s.settings;
         if s.color_sig != self.color_sig {
             for d in self.designs.iter_mut() {
                 self.counter += 1;
-                d.tex = make_tex(ctx, &format!("u{}", self.counter), &d.eff, &self.color);
+                d.tex = make_tex(ctx, &format!("u{}", self.counter), &d.eff, d.profile.as_ref(), &self.color);
             }
         }
         self.selected = self.selected.filter(|&i| i < self.designs.len());
@@ -526,7 +555,7 @@ impl App {
             self.say(format!("Impossible de créer la mire : {e}"), true);
             return;
         }
-        if self.add_file(ctx, &path, 0) == 1 {
+        if self.add_file(ctx, &path, 0, true) == 1 {
             let d = self.designs.last_mut().unwrap();
             d.name = "Mire couleur".into();
             d.set_format(None);
@@ -576,12 +605,14 @@ impl App {
             gap: self.settings.gap,
             pages: self.settings.pages,
             shape: self.settings.shape,
+            shape_auto: self.settings.shape_auto,
             show_contour: self.settings.show_contour,
             magnet: self.settings.magnet,
             bleed: self.settings.bleed,
             mirror: self.settings.mirror,
             corners: self.settings.corners,
             import_mm: self.import_mm,
+            import_auto: self.import_auto,
             zoom: self.zoom,
             printer: self.printer.clone(),
             driver_settings: self.driver_settings.lock().unwrap().clone(),
@@ -601,16 +632,30 @@ impl App {
 
     /// Ajoute une image, ou toutes les pages d'un PDF (`page` = u32::MAX),
     /// ou une seule page d'un PDF (rechargement de la dernière planche).
+    /// `upright` : remettre droite une photo d'après l'orientation notée par l'appareil.
     /// Renvoie le nombre de designs ajoutés.
-    fn add_file(&mut self, ctx: &egui::Context, path: &Path, page: u32) -> usize {
+    fn add_file(&mut self, ctx: &egui::Context, path: &Path, page: u32, upright: bool) -> usize {
         let stem = path
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "Image".into());
-        if !pdf::is_pdf(path) {
-            return match image::open(path) {
+        if svg::is_svg(path) {
+            return match svg::render(path) {
                 Ok(img) => {
-                    self.push_design(ctx, stem, path, 0, img.to_rgba8());
+                    self.push_design(ctx, stem, path, 0, img, None);
+                    1
+                }
+                Err(e) => {
+                    self.say(format!("Impossible de lire le SVG {} : {e}", path.display()), true);
+                    0
+                }
+            };
+        }
+        if !pdf::is_pdf(path) {
+            return match photo::load(path, upright) {
+                Ok((img, profile)) => {
+                    self.push_design(ctx, stem, path, 0, img, profile);
+                    self.designs.last_mut().unwrap().upright = upright;
                     1
                 }
                 Err(e) => {
@@ -637,7 +682,7 @@ impl App {
             match r {
                 Ok(img) => {
                     let name = if multi { format!("{stem} · p.{}", p + 1) } else { stem.clone() };
-                    self.push_design(ctx, name, path, p, img);
+                    self.push_design(ctx, name, path, p, img, None);
                     added += 1;
                 }
                 Err(e) => self.say(format!("Page {} de {} illisible : {e}", p + 1, path.display()), true),
@@ -649,16 +694,54 @@ impl App {
         added
     }
 
-    fn add_image(&mut self, ctx: &egui::Context, path: &Path) -> bool {
-        self.add_file(ctx, path, u32::MAX) > 0
+    /// Recharge les images d'une planche ; celles qui manquent sont gardées dans `missing`.
+    fn restore_designs(&mut self, ctx: &egui::Context, restore: Vec<prefs::SavedDesign>) {
+        let retrying = std::mem::take(&mut self.retrying);
+        let mut missing = 0;
+        for s in restore {
+            let n = self.add_file(ctx, &s.path, s.page, s.upright);
+            if n == 0 {
+                missing += 1;
+                // Une faute de frappe en ligne de commande (sans taille) n'est pas à garder.
+                if s.width_mm > 0.0 {
+                    self.missing.push(s);
+                }
+                continue;
+            }
+            for i in self.designs.len() - n..self.designs.len() {
+                if s.rotated {
+                    self.rotate(ctx, i);
+                }
+                let d = &mut self.designs[i];
+                d.count = s.count;
+                if s.width_mm > 0.0 {
+                    d.frame = s.frame;
+                    d.pan = s.pan;
+                    d.width_mm = s.width_mm;
+                }
+            }
+            self.selected = None;
+        }
+        if missing > 0 {
+            self.say(format!("{missing} image(s) de la planche sont introuvables."), true);
+        } else if retrying {
+            self.say("Images retrouvées.", false);
+        }
     }
 
-    fn push_design(&mut self, ctx: &egui::Context, name: String, path: &Path, page: u32, img: RgbaImage) {
+    fn add_image(&mut self, ctx: &egui::Context, path: &Path) -> bool {
+        self.add_file(ctx, path, u32::MAX, true) > 0
+    }
+
+    fn push_design(&mut self, ctx: &egui::Context, name: String, path: &Path, page: u32, img: RgbaImage, profile: Option<icc::Profile>) {
         let base = Arc::new(img);
         self.counter += 1;
         let aspect = base.width() as f32 / base.height() as f32;
-        let width_mm = if aspect >= 1.0 { self.import_mm } else { self.import_mm * aspect };
-        let tex = make_tex(ctx, &format!("d{}", self.counter), &base, &self.color);
+        let auto = if self.import_auto { auto::long_side(aspect, &self.formats) } else { None };
+        let long = auto.unwrap_or(self.import_mm);
+        let width_mm = if aspect >= 1.0 { long } else { long * aspect };
+        let round = auto::is_round(&base);
+        let tex = make_tex(ctx, &format!("d{}", self.counter), &base, profile.as_ref(), &self.color);
         self.designs.push(Design {
             name: name.clone(),
             path: path.to_path_buf(),
@@ -671,19 +754,24 @@ impl App {
             count: 1,
             frame: None,
             pan: [0.5, 0.5],
+            profile,
+            upright: true,
+            round,
         });
         let f = self.import_format.as_ref().and_then(|n| self.formats.iter().find(|f| &f.name == n)).cloned();
         if let Some(f) = f {
             self.designs.last_mut().unwrap().set_format(Some(&f));
         }
         self.selected = Some(self.designs.len() - 1);
-        self.say(format!("« {name} » ajouté. Clic droit sur l'image pour choisir le nombre d'exemplaires."), false);
+        let d = self.designs.last().unwrap();
+        let size = format!("{:.0} × {:.0} mm", d.width_mm, d.height_mm());
+        self.say(format!("« {name} » ajouté en {size}. Clic droit sur l'image pour choisir le nombre d'exemplaires."), false);
     }
 
     fn pick_images(&mut self, ctx: &egui::Context) {
         if let Some(files) = rfd::FileDialog::new()
             .set_title("Ajouter des images")
-            .add_filter("Images et PDF", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "pdf"])
+            .add_filter("Images, SVG et PDF", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "svg", "svgz", "pdf"])
             .pick_files()
         {
             for f in files {
@@ -702,7 +790,7 @@ impl App {
         d.eff = if d.rotated { Arc::new(image::imageops::rotate90(d.base.as_ref())) } else { d.base.clone() };
         d.width_mm = h;
         self.counter += 1;
-        d.tex = make_tex(ctx, &format!("r{}", self.counter), &d.eff, &self.color);
+        d.tex = make_tex(ctx, &format!("r{}", self.counter), &d.eff, d.profile.as_ref(), &self.color);
     }
 
     /// Images converties pour la sortie + mise en page (retournées si miroir).
@@ -716,7 +804,7 @@ impl App {
             } else {
                 d.eff.as_ref()
             };
-            match self.color.for_output(src) {
+            match self.color.for_output(src, d.profile.as_ref()) {
                 Ok(mut i) => {
                     if self.settings.mirror {
                         image::imageops::flip_horizontal_in_place(&mut i);
@@ -748,7 +836,7 @@ impl App {
         };
         let Some((imgs, l)) = self.output(layout) else { return };
         let icc = self.color.out.as_ref().map(|p| p.bytes.clone());
-        let r = render::export_pdf(&imgs, &l, &self.settings, self.settings.pages, &path, icc.as_ref().map(|b| b.as_slice()));
+        let r = render::export_pdf(&imgs, &l, &self.settings, l.printed_pages(self.settings.pages), &path, icc.as_ref().map(|b| b.as_slice()));
         match r {
             Ok(()) => {
                 self.say(format!("PDF enregistré : {}", path.display()), false);
@@ -762,6 +850,7 @@ impl App {
         let printer = self.printer.clone();
         let Some((imgs, layout)) = self.output(layout) else { return };
         let settings = self.settings.clone();
+        let sheets = layout.printed_pages(settings.pages);
         let tx = self.tx.clone();
         let rctx = ctx.clone();
         let icc = self.color.out.as_ref().map(|p| p.bytes.clone());
@@ -780,7 +869,7 @@ impl App {
                 let dir: PathBuf = std::env::temp_dir().join("planche-contact");
                 let _ = std::fs::create_dir_all(&dir);
                 let f = dir.join("planche.pdf");
-                if let Err(e) = render::export_pdf(&imgs, &layout, &settings, settings.pages, &f, icc.as_ref().map(|b| b.as_slice())) {
+                if let Err(e) = render::export_pdf(&imgs, &layout, &settings, sheets, &f, icc.as_ref().map(|b| b.as_slice())) {
                     let _ = tx.send((format!("Échec du rendu : {e}"), true));
                     return;
                 }
@@ -790,9 +879,9 @@ impl App {
             };
             #[cfg(windows)]
             let sent = {
-                let pages: Vec<_> = (0..settings.pages).map(|pg| render::render_page(&imgs, &layout, &settings, pg, 300.0)).collect();
+                let pages: Vec<_> = (0..sheets).map(|pg| render::render_page(&imgs, &layout, &settings, pg, 300.0)).collect();
                 let saved = driver_settings.lock().unwrap().get(&printer).cloned();
-                print::print_pages(&printer, &pages, saved.as_deref(), hwnd, icc.is_some()).map(|dm| {
+                print::print_pages(&printer, &pages, saved.as_deref(), hwnd, icc.is_some()).map(|(dm, _)| {
                     driver_settings.lock().unwrap().insert(printer.clone(), dm);
                 })
             };
@@ -943,6 +1032,7 @@ impl eframe::App for App {
         // Ouverture d'une planche enregistrée : remplace la planche actuelle.
         if let Some(pl) = self.pending_open.take() {
             self.designs.clear();
+            self.missing.clear();
             self.selected = None;
             self.settings = pl.settings();
             self.restore = pl.designs;
@@ -950,29 +1040,8 @@ impl eframe::App for App {
 
         // Dernière planche, planche enregistrée ou images passées en ligne de commande.
         let restore = std::mem::take(&mut self.restore);
-        let mut missing = 0;
-        for s in restore {
-            let n = self.add_file(ctx, &s.path, s.page);
-            if n == 0 {
-                missing += 1;
-                continue;
-            }
-            for i in self.designs.len() - n..self.designs.len() {
-                if s.rotated {
-                    self.rotate(ctx, i);
-                }
-                let d = &mut self.designs[i];
-                d.count = s.count;
-                if s.width_mm > 0.0 {
-                    d.frame = s.frame;
-                    d.pan = s.pan;
-                    d.width_mm = s.width_mm;
-                }
-            }
-            self.selected = None;
-        }
-        if missing > 0 {
-            self.say(format!("{missing} image(s) de la planche sont introuvables."), true);
+        if !restore.is_empty() {
+            self.restore_designs(ctx, restore);
         }
 
         // Raccourcis clavier (sauf pendant la saisie dans un champ). Seulement à la première
@@ -1034,7 +1103,7 @@ impl eframe::App for App {
             self.color_sig = sig;
             for d in self.designs.iter_mut() {
                 self.counter += 1;
-                d.tex = make_tex(ctx, &format!("c{}", self.counter), &d.eff, &self.color);
+                d.tex = make_tex(ctx, &format!("c{}", self.counter), &d.eff, d.profile.as_ref(), &self.color);
             }
         }
         if let Some(i) = self.pending_remove.take() {
@@ -1045,6 +1114,7 @@ impl eframe::App for App {
         }
         if std::mem::take(&mut self.pending_clear) {
             self.designs.clear();
+            self.missing.clear();
             self.selected = None;
             self.settings.pages = 1;
             self.say("Planche vidée.", false);
@@ -1168,7 +1238,7 @@ impl App {
                         ctx.request_repaint();
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let can = !self.designs.is_empty();
+                        let can = layout.printed_pages(self.settings.pages) > 0;
                         let can_print = can && !self.printer.is_empty();
                         if ui.add_enabled(can_print, primary("Imprimer…")).clicked() {
                             self.print(ctx, layout);
@@ -1296,6 +1366,7 @@ impl App {
                         ui.add_space(8.0);
                     }
                     self.design_cards(ui, ctx);
+                    self.missing_card(ui, ctx);
                     ui.add_space(6.0);
 
                     let b = self.bleed();
@@ -1331,8 +1402,20 @@ impl App {
                         });
                         ui.horizontal(|ui| {
                             field_label(ui, "Découpe");
-                            ui.selectable_value(&mut self.settings.shape, Shape::Rect, "Carré");
-                            ui.selectable_value(&mut self.settings.shape, Shape::Ellipse, "Rond");
+                            let s = &mut self.settings;
+                            if ui
+                                .selectable_label(s.shape_auto, "Auto")
+                                .on_hover_text("Chaque image a sa forme : ronde pour un dessin rond sur fond uni ou transparent, carrée sinon.")
+                                .clicked()
+                            {
+                                s.shape_auto = true;
+                            }
+                            for (shape, name) in [(Shape::Rect, "Carré"), (Shape::Ellipse, "Rond")] {
+                                if ui.selectable_label(!s.shape_auto && s.shape == shape, name).clicked() {
+                                    s.shape_auto = false;
+                                    s.shape = shape;
+                                }
+                            }
                         });
                         ui.horizontal(|ui| {
                             field_label(ui, "");
@@ -1354,8 +1437,17 @@ impl App {
                         ui.horizontal(|ui| {
                             field_label(ui, "Taille import");
                             ui.add(egui::DragValue::new(&mut self.import_mm).range(10.0..=200.0).speed(0.5).suffix(" mm"));
+                            ui.checkbox(&mut self.import_auto, "Auto")
+                                .on_hover_text("Reconnaît les proportions d'un magnet, d'un mug ou d'un de vos formats, et donne la bonne taille.");
                         });
-                        hint(ui, "Largeur donnée aux nouvelles images (côté le plus long).");
+                        hint(
+                            ui,
+                            if self.import_auto {
+                                "Nouvelles images : taille du magnet ou du mug si les proportions correspondent, sinon cette valeur (côté le plus long)."
+                            } else {
+                                "Largeur donnée aux nouvelles images (côté le plus long)."
+                            },
+                        );
                         if ui
                             .add_enabled(!self.designs.is_empty(), secondary("Optimiser la place"))
                             .on_hover_text("Change l'ordre et le sens (portrait / paysage) des designs pour utiliser moins de papier")
@@ -1427,6 +1519,7 @@ impl App {
                                     gap: self.settings.gap,
                                     pages: self.settings.pages,
                                     shape: self.settings.shape,
+                                    shape_auto: self.settings.shape_auto,
                                     show_contour: self.settings.show_contour,
                                     magnet: self.settings.magnet,
                                     bleed: self.settings.bleed,
@@ -1515,7 +1608,7 @@ impl App {
                     });
 
                     section(ui, "s_icc", "Couleurs (profil ICC)", false, |ui| {
-                        profile_picker(ui, "icc_src", "Profil des images", &mut self.color.src, &self.profiles, &mut self.status);
+                        profile_picker(ui, "icc_src", "Profil des images qui n'en contiennent pas", &mut self.color.src, &self.profiles, &mut self.status);
                         profile_picker(ui, "icc_out", "Profil de sortie (imprimante + papier)", &mut self.color.out, &self.profiles, &mut self.status);
                         ui.horizontal(|ui| {
                             field_label(ui, "Intention");
@@ -1546,6 +1639,34 @@ impl App {
             });
     }
 
+    /// Images introuvables de la planche : réessayer quand le fichier est revenu, ou les oublier.
+    fn missing_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.missing.is_empty() {
+            return;
+        }
+        egui::Frame::new().fill(CARD).stroke(Stroke::new(1.0, WARN)).corner_radius(CornerRadius::same(12)).inner_margin(Margin::same(10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(format!("⚠ {} image(s) introuvable(s)", self.missing.len())).color(WARN));
+            for s in &self.missing {
+                let name = s.path.file_name().unwrap_or_default().to_string_lossy();
+                ui.add(egui::Label::new(RichText::new(format!("{name} · {} ex.", s.count)).color(MUTED).small()).truncate())
+                    .on_hover_text(s.path.display().to_string());
+            }
+            hint(ui, "Gardées avec la planche. Rebranche la clé ou remets le dossier en place, puis réessaie.");
+            ui.horizontal(|ui| {
+                if ui.button("Réessayer").clicked() {
+                    self.restore = std::mem::take(&mut self.missing);
+                    self.retrying = true;
+                    ctx.request_repaint();
+                }
+                if ui.button("Oublier").on_hover_text("Les retirer de la planche (Ctrl+Z pour annuler)").clicked() {
+                    self.missing.clear();
+                }
+            });
+        });
+        ui.add_space(6.0);
+    }
+
     fn design_cards(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let b = self.bleed();
         let mut remove = None;
@@ -1569,10 +1690,12 @@ impl App {
                                 ui.painter().rect_filled(r, 8.0, Color32::from_rgb(24, 25, 29));
                                 let a = d.aspect();
                                 let s = if a >= 1.0 { Vec2::new(56.0, 56.0 / a) } else { Vec2::new(56.0 * a, 56.0) };
+                                // Seulement la partie gardée par le recadrage.
+                                let [u0, v0, u1, v1] = d.crop_uv();
                                 ui.painter().image(
                                     d.tex.id(),
                                     Rect::from_center_size(r.center(), s),
-                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u1, v1)),
                                     Color32::WHITE,
                                 );
                                 ui.vertical(|ui| {
@@ -1610,7 +1733,7 @@ impl App {
                                     let mut w = d.width_mm;
                                     let mut h = d.height_mm();
                                     ui.label(RichText::new("L").color(MUTED));
-                                    if ui.add(egui::DragValue::new(&mut w).range(5.0..=400.0).suffix(" mm").speed(0.2).fixed_decimals(1)).changed() {
+                                    if ui.add(size_field(&mut w)).changed() {
                                         if d.frame.is_some() {
                                             // Format fixe : la hauteur ne bouge pas, le recadrage s'adapte.
                                             d.frame = Some(w / h);
@@ -1618,7 +1741,7 @@ impl App {
                                         d.width_mm = w;
                                     }
                                     ui.label(RichText::new("H").color(MUTED));
-                                    if ui.add(egui::DragValue::new(&mut h).range(5.0..=400.0).suffix(" mm").speed(0.2).fixed_decimals(1)).changed() {
+                                    if ui.add(size_field(&mut h)).changed() {
                                         if d.frame.is_some() {
                                             d.frame = Some(d.width_mm / h);
                                         } else {
@@ -1802,7 +1925,7 @@ impl App {
                                 }
                             } else if self.settings.show_contour {
                                 let st = Stroke::new(1.2, CUT);
-                                match self.settings.shape {
+                                match p.shape {
                                     Shape::Rect => {
                                         painter.rect_stroke(r, 0.0, st, StrokeKind::Middle);
                                     }
@@ -1836,7 +1959,7 @@ impl App {
                                     });
                                     ui.horizontal(|ui| {
                                         field_label(ui, "Largeur");
-                                        ui.add(egui::DragValue::new(&mut d.width_mm).range(5.0..=400.0).suffix(" mm").speed(0.2).fixed_decimals(1));
+                                        ui.add(size_field(&mut d.width_mm));
                                     });
                                     ui.horizontal(|ui| {
                                         field_label(ui, "Format");
@@ -2013,4 +2136,82 @@ fn profile_picker(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Tape `typed` puis Entrée dans le champ H d'une image aux proportions gardées ;
+    /// renvoie (largeur, hauteur) obtenues.
+    fn type_height(typed: &str) -> (f32, f32) {
+        let aspect = 5.0 / 7.1;
+        let mut width = 50.0f32;
+        let ctx = egui::Context::default();
+        let mut id = None;
+        let mut frame = |events: Vec<egui::Event>, focus: bool| {
+            let input = egui::RawInput { events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                let (mut w, mut h) = (width, width / aspect);
+                if ui.add(size_field(&mut w)).changed() {
+                    width = w;
+                }
+                let r = ui.add(size_field(&mut h));
+                if r.changed() {
+                    width = h * aspect;
+                }
+                id = Some(r.id);
+            });
+            // egui (en mode debug) refuse qu'on jette des textures sans le dire.
+            out.textures_delta.clear();
+            if focus {
+                ctx.memory_mut(|m| m.request_focus(id.unwrap()));
+            }
+        };
+        frame(vec![], true);
+        // Tout sélectionner, comme le fait un clic dans le champ.
+        let cmd = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+        frame(vec![egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: cmd }], false);
+        for c in typed.chars() {
+            frame(vec![egui::Event::Text(c.to_string())], false);
+            frame(vec![], false);
+        }
+        let key = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        frame(vec![key(true)], false);
+        frame(vec![key(false)], false);
+        frame(vec![], false);
+        (width, width / aspect)
+    }
+
+    /// La planche rouverte garde ses images introuvables, et les reprend quand elles reviennent.
+    #[test]
+    fn missing_images_stay_in_the_board() {
+        let dir = std::env::temp_dir().join(format!("pc-manquante-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cle-usb.png");
+        let _ = std::fs::remove_file(&path);
+        let saved = prefs::SavedDesign { path: path.clone(), page: 0, count: 4, width_mm: 75.0, rotated: false, frame: None, pan: [0.5, 0.5], upright: true };
+        let ctx = egui::Context::default();
+        let mut app = App::new();
+        app.restore.clear();
+        app.missing.clear();
+        app.restore_designs(&ctx, vec![saved.clone()]);
+        assert!(app.designs.is_empty());
+        assert!(app.saved_designs() == vec![saved.clone()]);
+        RgbaImage::from_pixel(150, 110, image::Rgba([200, 40, 40, 255])).save(&path).unwrap();
+        let again = std::mem::take(&mut app.missing);
+        app.restore_designs(&ctx, again);
+        assert!(app.missing.is_empty() && app.designs[0].count == 4);
+        assert!(app.saved_designs() == vec![saved]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn typed_height_is_kept() {
+        for (typed, want) in [("2", 2.0), ("20", 20.0), ("5", 5.0), ("125", 125.0)] {
+            let (w, h) = type_height(typed);
+            assert!((h - want).abs() < 0.01, "tapé {typed} : H = {h}");
+            assert!((w - want * 5.0 / 7.1).abs() < 0.01, "tapé {typed} : L = {w}");
+        }
+    }
 }

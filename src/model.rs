@@ -19,6 +19,8 @@ pub struct Settings {
     pub gap: f32,
     pub pages: usize,
     pub shape: Shape,
+    /// Découpe ronde ou carrée choisie pour chaque image (`shape` est alors ignoré).
+    pub shape_auto: bool,
     pub show_contour: bool,
     /// Mode magnet / sublimation : chaque image déborde de `bleed` mm de chaque côté.
     pub magnet: bool,
@@ -36,6 +38,7 @@ impl Default for Settings {
             gap: 3.0,
             pages: 1,
             shape: Shape::Rect,
+            shape_auto: true,
             show_contour: true,
             magnet: true,
             bleed: 1.5,
@@ -92,6 +95,13 @@ pub struct Design {
     pub frame: Option<f32>,
     /// Position du recadrage (0..1, 0.5 = centré).
     pub pan: [f32; 2],
+    /// Profil ICC contenu dans l'image (`None` : celui des réglages).
+    pub profile: Option<crate::icc::Profile>,
+    /// Photo remise droite d'après l'orientation notée par l'appareil. Faux pour les images des
+    /// planches enregistrées avant cette correction : elles gardent leur aspect.
+    pub upright: bool,
+    /// L'image est un disque ou un ovale sur fond uni ou transparent.
+    pub round: bool,
 }
 
 impl Design {
@@ -114,6 +124,11 @@ impl Design {
             let v = self.pan[1].clamp(0.0, 1.0) * (1.0 - h);
             [0.0, v, 1.0, v + h]
         }
+    }
+    /// Découpe qui convient à ce design : ronde si l'image l'est et que le recadrage ne l'entame pas.
+    pub fn auto_shape(&self) -> Shape {
+        let [u0, v0, u1, v1] = self.crop_uv();
+        if self.round && u1 - u0 > 0.97 && v1 - v0 > 0.97 { Shape::Ellipse } else { Shape::Rect }
     }
     /// Image recadrée (pour l'impression et le PDF).
     pub fn cropped(&self) -> RgbaImage {
@@ -172,6 +187,8 @@ pub struct Placed {
     /// en mode magnet : l'image la couvre et le surplus est rogné).
     pub iw: f32,
     pub ih: f32,
+    /// Forme du trait de coupe.
+    pub shape: Shape,
 }
 
 impl Placed {
@@ -204,13 +221,24 @@ impl Layout {
     pub fn fits(&self, pages: usize) -> bool {
         self.oversize.is_empty() && self.pages_needed <= pages
     }
+    /// Pages à imprimer parmi les `pages` de la planche : celles du bout restées vides sont
+    /// laissées de côté. 0 si la planche est vide.
+    pub fn printed_pages(&self, pages: usize) -> usize {
+        self.items.iter().map(|p| p.page + 1).filter(|&n| n <= pages).max().unwrap_or(0)
+    }
 }
 
 /// Place les éléments en rangées, dans l'ordre des designs, page après page.
 pub fn compute(designs: &[Design], s: &Settings, scales: &[f32]) -> Layout {
     let sizes: Vec<(f32, f32, u32)> =
         designs.iter().enumerate().map(|(i, d)| (d.width_mm * scales[i], d.height_mm() * scales[i], d.count)).collect();
-    compute_sizes(&sizes, s)
+    let mut l = compute_sizes(&sizes, s);
+    if s.shape_auto {
+        for p in &mut l.items {
+            p.shape = designs[p.design].auto_shape();
+        }
+    }
+    l
 }
 
 /// Mise en page à partir des tailles (largeur, hauteur en mm, exemplaires) de chaque design.
@@ -249,6 +277,7 @@ pub fn compute_sizes(sizes: &[(f32, f32, u32)], s: &Settings) -> Layout {
                 h,
                 iw,
                 ih,
+                shape: s.shape,
             });
             x += w + s.gap;
             row_h = row_h.max(h);
@@ -394,6 +423,9 @@ mod tests {
             count,
             frame: Some(75.0 / 55.0),
             pan: [0.5, 0.5],
+            profile: None,
+            upright: true,
+            round: false,
         }
     }
 
@@ -412,8 +444,34 @@ mod tests {
     }
 
     #[test]
+    fn empty_pages_are_not_printed() {
+        let s = Settings { pages: 3, ..Settings::default() };
+        let used = |n| compute(&[magnet(n)], &s, &[1.0]).printed_pages(s.pages);
+        assert_eq!([used(0), used(1), used(8), used(9)], [0, 1, 1, 2]);
+        // Ce qui déborde des pages demandées n'est pas imprimé.
+        assert_eq!(used(200), 3);
+    }
+
+    #[test]
+    fn each_design_gets_its_own_cut() {
+        let mut logo = magnet(2);
+        logo.round = true;
+        logo.frame = None;
+        let d = vec![magnet(1), logo];
+        let shapes = |d: &[Design], s: &Settings| compute(d, s, &[1.0, 1.0]).items.iter().map(|p| p.shape).collect::<Vec<_>>();
+        let (r, e) = (Shape::Rect, Shape::Ellipse);
+        assert_eq!(shapes(&d, &Settings::default()), [r, e, e]);
+        // Forme imposée : la même pour tous.
+        assert_eq!(shapes(&d, &Settings { shape_auto: false, shape: e, ..Settings::default() }), [e, e, e]);
+        // Recadré dans un autre format, le rond est entamé : découpe carrée.
+        let mut d = d;
+        d[1].frame = Some(1.0);
+        assert_eq!(shapes(&d, &Settings::default()), [r, r, r]);
+    }
+
+    #[test]
     fn corner_marks_stay_outside() {
-        let p = Placed { design: 0, page: 0, x: 10.0, y: 20.0, w: 30.0, h: 40.0, iw: 30.0, ih: 40.0 };
+        let p = Placed { design: 0, page: 0, x: 10.0, y: 20.0, w: 30.0, h: 40.0, iw: 30.0, ih: 40.0, shape: Shape::Rect };
         let m = corner_marks(&p, 3.0);
         assert_eq!(m.len(), 8);
         for [a, b] in m {
@@ -444,6 +502,9 @@ mod tests {
             count: 1,
             frame: None,
             pan: [0.5, 0.5],
+            profile: None,
+            upright: true,
+            round: false,
         };
         assert_eq!(d.cropped().dimensions(), (300, 200));
         // Format carré, cadré à gauche : 200 × 200, rouge à gauche, bleu à droite.

@@ -57,7 +57,8 @@ mod devmode {
 
 /// Ouvre la fenêtre de réglages du pilote, puis imprime les pages (A4, 300 dpi, déjà converties
 /// pour l'imprimante si `app_color`). `saved` : réglages gardés de la fois précédente (texte
-/// hexadécimal). Renvoie les réglages choisis, à garder pour la prochaine fois.
+/// hexadécimal). Renvoie les réglages choisis, à garder pour la prochaine fois, et le nombre
+/// d'exemplaires demandé dans la fenêtre du pilote.
 #[cfg(windows)]
 pub fn print_pages(
     printer: &str,
@@ -65,7 +66,7 @@ pub fn print_pages(
     saved: Option<&str>,
     parent: Option<isize>,
     app_color: bool,
-) -> Result<String, String> {
+) -> Result<(String, u32), String> {
     use craft_print::rgb;
     let start = saved
         .and_then(|h| rgb::DevMode::from_hex(h).ok())
@@ -77,7 +78,7 @@ pub fn print_pages(
         return Err("annulée".into());
     };
     send_pages(printer, &dm, pages, app_color, None)?;
-    Ok(dm.to_hex())
+    Ok((dm.to_hex(), devmode::copies(&dm)))
 }
 
 /// Envoie les pages avec ces réglages (vérifie d'abord que le papier est A4).

@@ -20,27 +20,38 @@ pub struct Profile {
     pub name: String,
     pub path: std::path::PathBuf,
     pub bytes: Arc<Vec<u8>>,
+    /// Ce profil donne les mêmes couleurs que sRGB : rien à convertir vers l'écran.
+    pub srgb: bool,
 }
 
 impl Profile {
     pub fn load(path: &Path) -> Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "profil".into());
+        Self::from_bytes(bytes, name, path.to_path_buf())
+    }
+
+    /// Profil intégré à une image ; `None` s'il est inutilisable (CMJN, gris, abîmé).
+    pub fn embedded(bytes: Vec<u8>) -> Option<Self> {
+        Self::from_bytes(bytes, "profil de l'image".into(), std::path::PathBuf::new()).ok()
+    }
+
+    fn from_bytes(bytes: Vec<u8>, name: String, path: std::path::PathBuf) -> Result<Self, String> {
         let p = LProfile::new_icc(&bytes).map_err(|e| format!("profil illisible : {e}"))?;
         if p.color_space() != ColorSpaceSignature::RgbData {
             return Err("ce profil n'est pas RVB (CMJN ou gris) : choisis un profil RVB".into());
         }
         let srgb = LProfile::new_srgb();
-        transform(&srgb, &p, Intent::Relative, false)
+        let to_srgb = transform(&srgb, &p, Intent::Relative, false)
             .and_then(|_| transform(&p, &srgb, Intent::Relative, false))
             .map_err(|e| format!("profil non utilisable par le logiciel ({e})"))?;
-        Ok(Self {
-            path: path.to_path_buf(),
-            name: path
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "profil".into()),
-            bytes: Arc::new(bytes),
-        })
+        // Quelques couleurs, des gris aux plus vives : si aucune ne bouge, c'est du sRGB.
+        let levels = [0u8, 64, 128, 192, 255];
+        let src: Vec<Px> = (0..125).map(|i| [levels[i / 25], levels[i / 5 % 5], levels[i % 5], 255]).collect();
+        let mut dst = vec![[0u8; 4]; src.len()];
+        to_srgb.transform_pixels(&src, &mut dst);
+        let srgb = src.iter().zip(&dst).all(|(a, b)| (0..3).all(|i| a[i].abs_diff(b[i]) <= 2));
+        Ok(Self { name, path, bytes: Arc::new(bytes), srgb })
     }
 }
 
@@ -76,7 +87,7 @@ impl Intent {
 
 #[derive(Clone, Default)]
 pub struct Color {
-    /// Profil des images (sRGB si vide).
+    /// Profil des images qui n'en contiennent pas (sRGB si vide).
     pub src: Option<Profile>,
     /// Profil de sortie : imprimante + papier (sRGB si vide).
     pub out: Option<Profile>,
@@ -92,7 +103,7 @@ pub struct Color {
     pub contrast: i32,
 }
 
-fn parse(p: &Option<Profile>) -> Result<LProfile, String> {
+fn parse(p: Option<&Profile>) -> Result<LProfile, String> {
     match p {
         Some(p) => LProfile::new_icc(&p.bytes).map_err(|e| e.to_string()),
         None => Ok(LProfile::new_srgb()),
@@ -155,26 +166,33 @@ impl Color {
         )
     }
 
-    /// Image prête pour le PDF / l'imprimante : profil des images → profil de sortie.
-    pub fn for_output(&self, img: &RgbaImage) -> Result<RgbaImage, String> {
-        let img = &self.tint(img);
-        if self.src.is_none() && self.out.is_none() {
-            return Ok(img.clone());
+    /// Profil d'une image : le sien (`own`) s'il existe, sinon celui choisi dans les réglages.
+    fn source<'a>(&'a self, own: Option<&'a Profile>) -> Option<&'a Profile> {
+        own.or(self.src.as_ref()).filter(|p| !p.srgb)
+    }
+
+    /// Image prête pour le PDF / l'imprimante : profil de l'image → profil de sortie.
+    pub fn for_output(&self, img: &RgbaImage, own: Option<&Profile>) -> Result<RgbaImage, String> {
+        let img = self.tint(img);
+        let src = self.source(own);
+        if src.is_none() && self.out.is_none() {
+            return Ok(img);
         }
-        convert(img, &parse(&self.src)?, &parse(&self.out)?, self.intent, self.bpc)
+        convert(&img, &parse(src)?, &parse(self.out.as_ref())?, self.intent, self.bpc)
     }
 
     /// Image telle qu'elle doit s'afficher à l'écran (sRGB).
-    pub fn for_screen(&self, img: &RgbaImage) -> RgbaImage {
+    pub fn for_screen(&self, img: &RgbaImage, own: Option<&Profile>) -> RgbaImage {
         let img = &self.tint(img);
         let srgb = LProfile::new_srgb();
         let attempt = || -> Result<RgbaImage, String> {
-            let src = parse(&self.src)?;
+            let source = self.source(own);
+            let src = parse(source)?;
             if self.softproof && self.out.is_some() {
-                let out = parse(&self.out)?;
+                let out = parse(self.out.as_ref())?;
                 let printed = convert(img, &src, &out, self.intent, self.bpc)?;
                 convert(&printed, &out, &srgb, Intent::Relative, false)
-            } else if self.src.is_some() {
+            } else if source.is_some() {
                 convert(img, &src, &srgb, Intent::Relative, false)
             } else {
                 Ok(img.clone())
@@ -244,7 +262,7 @@ mod tests {
         for p in &list {
             let Ok(pr) = Profile::load(p) else { continue };
             let c = Color { out: Some(pr.clone()), softproof: true, ..Default::default() };
-            match c.for_output(&img) {
+            match c.for_output(&img, None) {
                 Ok(o) => { ok += 1; println!("{} -> {:?}", pr.name, o.get_pixel(0, 0)); }
                 Err(e) => println!("{} : {e}", pr.name),
             }

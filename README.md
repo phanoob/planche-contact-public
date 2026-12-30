@@ -7,8 +7,10 @@ Faite pour Windows ; prévue aussi pour Mac et Linux (voir plus bas, non testé)
 
 ## Fonctions
 
-- Glisser-déposer ou bouton « Ajouter des images » (PNG, JPEG, WebP, BMP, GIF, TIFF, PDF).
+- Glisser-déposer ou bouton « Ajouter des images » (PNG, JPEG, WebP, BMP, GIF, TIFF, SVG, PDF).
+  Un SVG est rendu net (3000 px sur le côté long), textes compris (polices du système).
   Un PDF donne un design par page, rendu par craft-pdf (le moteur PDF de Windows en secours).
+  Les photos de téléphone sont remises droites, et le profil couleur contenu dans l'image est respecté.
 - Clic droit sur une image : nombre d'exemplaires, largeur, format, portrait / paysage, retirer.
 - Touche Suppr sur l'image sélectionnée : un exemplaire de moins (retirée au dernier).
 - Annuler / Rétablir (Ctrl+Z, Ctrl+Y ou Ctrl+Maj+Z).
@@ -21,12 +23,16 @@ Faite pour Windows ; prévue aussi pour Mac et Linux (voir plus bas, non testé)
   pour utiliser moins de papier.
 - Récapitulatif par format dans la barre d'état (ex. « 10 Magnet · 2 Mug · 1 page(s) »).
 - Planches enregistrées sous un nom (`%APPDATA%\PlancheContact\planches`), à rouvrir en un clic.
+- Images introuvables (clé débranchée, dossier déplacé) gardées avec la planche : « Réessayer »
+  quand elles sont revenues, ou « Oublier ».
+- Les pages restées vides ne sont ni imprimées ni exportées.
 - Alerte au changement d'imprimante pour penser à vérifier les profils ICC.
 - Mise en page automatique des exemplaires à la suite, sur une ou plusieurs pages.
 - Redimensionnement en gardant les proportions (champs ou poignée sur la planche).
 - Si tout ne tient pas : proposer d'ajouter une page ou de réduire les images.
 - Mode magnet : débord autour de chaque image (1,5 mm par défaut, 75 × 55 → imprimé 78 × 58).
-- Traits de coupe carrés ou ronds, ou seulement des repères aux coins (rien sur le design) ;
+- Taille choisie à l'import d'après les proportions de l'image (magnet, mug ou format enregistré).
+- Traits de coupe carrés ou ronds, choisis automatiquement pour chaque image, ou seulement des repères aux coins (rien sur le design) ;
   impression en miroir pour le transfert.
 - Mire de test couleur (gris, couleurs pures, teintes chair, dégradés) à ajouter en un clic.
 - Couleurs : profil ICC des images et de sortie (LittleCMS), intention de rendu,

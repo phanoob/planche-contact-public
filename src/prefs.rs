@@ -7,7 +7,7 @@ use crate::model::{Format, Settings, Shape};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct SavedDesign {
     pub path: PathBuf,
     /// Page du PDF (0 pour une image).
@@ -21,6 +21,10 @@ pub struct SavedDesign {
     pub frame: Option<f32>,
     #[serde(default = "center")]
     pub pan: [f32; 2],
+    /// Orientation de l'appareil photo appliquée. Absent des planches plus anciennes : l'image
+    /// s'y ouvre comme avant, car elle a pu être redressée à la main.
+    #[serde(default)]
+    pub upright: bool,
 }
 
 fn center() -> [f32; 2] {
@@ -34,6 +38,9 @@ pub struct SavedPlanche {
     pub gap: f32,
     pub pages: usize,
     pub shape: Shape,
+    /// Absent des planches plus anciennes : elles gardent la forme choisie.
+    #[serde(default)]
+    pub shape_auto: bool,
     pub show_contour: bool,
     pub magnet: bool,
     pub bleed: f32,
@@ -50,6 +57,7 @@ impl SavedPlanche {
             gap: self.gap,
             pages: self.pages.max(1),
             shape: self.shape,
+            shape_auto: self.shape_auto,
             show_contour: self.show_contour,
             magnet: self.magnet,
             bleed: self.bleed,
@@ -66,12 +74,15 @@ pub struct Prefs {
     pub gap: f32,
     pub pages: usize,
     pub shape: Shape,
+    pub shape_auto: bool,
     pub show_contour: bool,
     pub magnet: bool,
     pub bleed: f32,
     pub mirror: bool,
     pub corners: bool,
     pub import_mm: f32,
+    /// Taille des nouvelles images d'après leurs proportions (magnet, mug), sinon `import_mm`.
+    pub import_auto: bool,
     pub zoom: f32,
     pub printer: String,
     pub src_icc: Option<PathBuf>,
@@ -100,12 +111,14 @@ impl Default for Prefs {
             gap: s.gap,
             pages: s.pages,
             shape: s.shape,
+            shape_auto: s.shape_auto,
             show_contour: s.show_contour,
             magnet: s.magnet,
             bleed: s.bleed,
             mirror: s.mirror,
             corners: s.corners,
             import_mm: 75.0,
+            import_auto: true,
             zoom: 1.0,
             printer: String::new(),
             src_icc: None,
@@ -213,5 +226,22 @@ pub fn save(json: &str) {
     let tmp = f.with_extension("json.tmp");
     if std::fs::write(&tmp, json).is_ok() {
         let _ = std::fs::rename(&tmp, &f);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_files_still_open() {
+        // Réglages d'avant : le choix automatique s'active. Planche d'avant : sa forme est gardée.
+        let p: Prefs = serde_json::from_str(r#"{"margin":3.0,"shape":"Rect","import_mm":200.0}"#).unwrap();
+        assert!(p.shape_auto && p.import_auto && p.import_mm == 200.0 && p.margin == 3.0);
+        let old = r#"{"margin":3.0,"gap":3.0,"pages":1,"shape":"Ellipse","show_contour":true,"magnet":true,"bleed":1.5,"mirror":false,"designs":[]}"#;
+        let s = serde_json::from_str::<SavedPlanche>(old).unwrap().settings();
+        assert!(!s.shape_auto && s.shape == Shape::Ellipse);
+        let d: SavedDesign = serde_json::from_str(r#"{"path":"a.jpg","count":2,"width_mm":75.0,"rotated":true}"#).unwrap();
+        assert!(!d.upright);
     }
 }
